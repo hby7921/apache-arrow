@@ -22,6 +22,7 @@
 
 #include "arrow/python/helpers.h"
 
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -299,13 +300,14 @@ bool PyFloat_IsNaN(PyObject* obj) {
 namespace {
 
 // Thread-safe one-time Python module import + attribute lookup. For Pandas and UUID.
-// Uses std::call_once when the GIL is disabled, or a simple boolean flag when
-// the GIL is enabled to avoid deadlocks. See ARROW-10519 for more details and
+// Free-threaded builds need synchronization even when started without the GIL.
+// For the regular build, see ARROW-10519 and
 // https://github.com/apache/arrow/commit/f69061935e92e36e25bb891177ca8bc4f463b272
 struct ModuleOnceRunner {
   std::string module_name;
 #ifdef Py_GIL_DISABLED
-  std::once_flag initialized;
+  std::atomic<bool> initialized{false};
+  std::once_flag once;
 #else
   bool initialized = false;
 #endif
@@ -328,7 +330,17 @@ struct ModuleOnceRunner {
       }
     };
 #ifdef Py_GIL_DISABLED
-    std::call_once(initialized, do_init);
+    if (initialized.load(std::memory_order_acquire)) {
+      return;
+    }
+    // A free-threaded build can run with the GIL enabled. Detach before
+    // waiting so the thread importing the module can reacquire the GIL.
+    PyReleaseGIL release;
+    std::call_once(once, [&]() {
+      PyAcquireGIL acquire;
+      do_init();
+      initialized.store(true, std::memory_order_release);
+    });
 #else
     if (!initialized) {
       do_init();

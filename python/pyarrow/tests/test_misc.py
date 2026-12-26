@@ -18,11 +18,55 @@
 import os
 import subprocess
 import sys
+import sysconfig
 
 import pytest
 
 import pyarrow as pa
 from pyarrow.lib import ArrowInvalid
+
+
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"),
+                    reason="requires a free-threaded build")
+def test_concurrent_array_import_with_gil():
+    # GH-55970: force an overlap during the first lazy pandas lookup.
+    code = """if True:
+        import sys
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        import pyarrow as pa
+
+        assert sys._is_gil_enabled()
+        assert "pandas" not in sys.modules
+        importing = threading.Event()
+        second_started = threading.Event()
+
+        class PandasLookup:
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == "pandas":
+                    importing.set()
+                    assert second_started.wait(5)
+                    time.sleep(0.2)  # Let the second thread enter the initializer.
+                    raise ModuleNotFoundError("no pandas")
+                return None
+
+        sys.meta_path.insert(0, PandasLookup())
+
+        def second_array():
+            second_started.set()
+            return pa.array([2])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(pa.array, [1])
+            assert importing.wait(5)
+            second = pool.submit(second_array)
+            assert first.result().to_pylist() == [1]
+            assert second.result().to_pylist() == [2]
+    """
+    subprocess.run([sys.executable, "-X", "gil=1", "-c", code],
+                   check=True, timeout=30)
 
 
 def test_get_include():
